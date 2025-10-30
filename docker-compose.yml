@@ -1,0 +1,110 @@
+services:
+  # This service is used to setup the template for the nginx config. Runs once at start up
+  template-setup:
+    image: alpine:latest
+    command: >
+      sh -c "
+        # Determine primary and backup based on ACTIVE_POOL
+        if [ \"$$ACTIVE_POOL\" = \"blue\" ]; then
+          PRIMARY=blue
+          BACKUP=green
+        else
+          PRIMARY=green
+          BACKUP=blue
+        fi &&
+
+        # Use sed to replace template variables
+        sed -e \"s/{{ PRIMARY }}/$$PRIMARY/g\" -e \"s/{{ BACKUP }}/$$BACKUP/g\" /templates/nginx.conf.template > /shared/nginx.conf &&
+        echo 'Nginx config generated successfully with PRIMARY=$$PRIMARY, BACKUP=$$BACKUP'
+      "
+    volumes:
+      - ./nginx.conf.template:/templates/nginx.conf.template:ro
+      - ./generated:/shared
+    environment:
+      ACTIVE_POOL: ${ACTIVE_POOL:-blue}
+    networks:
+      - app-network
+    restart: "no"
+
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "${PORT:-8080}:80"
+    volumes:
+      - ./generated/nginx.conf:/etc/nginx/nginx.conf:ro
+      - nginx_logs:/var/log/nginx
+    depends_on:
+      template-setup:
+        condition: service_completed_successfully
+      blue:
+        condition: service_started
+      green:
+        condition: service_started
+    networks:
+      - app-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+
+  blue:
+    image: ${BLUE_IMAGE}
+    ports:
+      - "8081:3000"
+    environment:
+      APP_POOL: blue
+      RELEASE_ID: ${RELEASE_ID_BLUE}
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000/healthz"]
+      interval: 3s
+      timeout: 2s
+      retries: 2
+    restart: unless-stopped
+
+  green:
+    image: ${GREEN_IMAGE}
+    ports:
+      - "8082:3000"
+    environment:
+      APP_POOL: green
+      RELEASE_ID: ${RELEASE_ID_GREEN}
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000/healthz"]
+      interval: 3s
+      timeout: 2s
+      retries: 2
+    restart: unless-stopped
+
+  alert_watcher:
+    image: python:3.11-slim
+    command: > 
+      sh -c "pip install -r /app/requirements.txt && python /app/watcher.py"
+    volumes:
+      - nginx_logs:/var/log/nginx:ro
+      - ./:/app:ro
+    environment:
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL}
+      ACTIVE_POOL: ${ACTIVE_POOL:-blue}
+      ERROR_RATE_THRESHOLD: ${ERROR_RATE_THRESHOLD:-2}
+      WINDOW_SIZE: ${WINDOW_SIZE:-200}
+      ALERT_COOLDOWN_SEC: ${ALERT_COOLDOWN_SEC:-300}
+      MAINTENANCE_MODE: ${MAINTENANCE_MODE:-false}
+    depends_on:
+      nginx:
+        condition: service_started
+    networks:
+      - app-network
+    restart: unless-stopped
+
+networks:
+  app-network:
+    driver: bridge
+
+volumes:
+  nginx_logs:
